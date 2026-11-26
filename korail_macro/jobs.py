@@ -29,6 +29,19 @@ SPEED_LABELS = {
     "normal": "보통 3~5초 (추천)",
     "slow": "느긋하게 10~20초 (며칠씩 걸어둘 때)",
 }
+STATUS_LABELS = {
+    "idle": "💤 대기",
+    "starting": "⏳ 시작 중",
+    "running": "🔄 두들기는 중",
+    "reserved": "🎉 예약 성공",
+    "found": "🔔 빈자리 알림 보냄",
+    "expired": "😢 시간 지남",
+    "stopped": "⏹  멈춤",
+    "failed": "⛔ 실패",
+    "dead": "💀 꺼져 있음",
+    "paused": "⏸  잠깐 멈춤 (봇 꺼짐)",
+}
+
 MIN_INTERVAL = 1.0  # 이보다 빠르면 코레일한테 차단당하기 쉽다
 MAX_TARGETS = 10
 
@@ -57,6 +70,7 @@ class Job:
     notify_only: bool = False  # True 면 빈자리 알림만 하고 예약은 안 함
     simulate: bool = False  # True 면 가짜 코레일 서버로 연습
     created_at: str = ""
+    owner: str = ""  # 텔레그램 봇 작업이면 주인의 텔레그램 ID
 
     def validate(self) -> None:
         if not self.targets:
@@ -102,6 +116,7 @@ class Job:
             "notify_only": self.notify_only,
             "simulate": self.simulate,
             "created_at": self.created_at,
+            "owner": self.owner,
         }
 
     @classmethod
@@ -119,6 +134,7 @@ class Job:
             notify_only=bool(d.get("notify_only", False)),
             simulate=bool(d.get("simulate", False)),
             created_at=d.get("created_at", ""),
+            owner=str(d.get("owner") or ""),
         )
 
 

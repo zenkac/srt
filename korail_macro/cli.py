@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import re
 import secrets
@@ -14,37 +15,29 @@ import unicodedata
 from datetime import datetime, timedelta
 
 from . import __version__
-from .config import Config, config_path, load_config, save_config
+from .bot import BOT_PROC_ID, COMMANDS, KorailBot
+from .config import Config, app_dir, config_path, load_config, save_config
 from .daemon import effective_status, is_running, start_background, stop_job
-from .jobs import MAX_TARGETS, SPEED_LABELS, SPEEDS, Job, JobNotFound, JobStore, Target
+from .inputs import mask, parse_passengers, parse_selection
+from .jobs import MAX_TARGETS, SPEED_LABELS, SPEEDS, STATUS_LABELS, Job, JobNotFound, JobStore, Target
 from .korail import (
     KorailClient,
     KorailError,
     LoginError,
-    NeedLoginError,
     NetworkError,
     Passengers,
     SeatOption,
     TrainType,
+    search_trains,
     seat_status,
 )
 from .macro import MacroRunner, Outcome, Reporter
 from .notify import HIGH, LocalNotifier, NotifyError, TelegramNotifier, build_notifier
+from .telegram import TelegramAPI, TelegramError
 from .simulate import SimulatedKorail
 from .stations import MAJOR_STATIONS, normalize_station, suggest_stations
 from .timeutil import add_minutes, fmt_date, fmt_duration, fmt_time, now_kst, parse_date, parse_time
 
-STATUS_LABELS = {
-    "idle": "💤 대기",
-    "starting": "⏳ 시작 중",
-    "running": "🔄 두들기는 중",
-    "reserved": "🎉 예약 성공",
-    "found": "🔔 빈자리 알림 보냄",
-    "expired": "😢 시간 지남",
-    "stopped": "⏹  멈춤",
-    "failed": "⛔ 실패",
-    "dead": "💀 꺼져 있음",
-}
 
 
 class Abort(Exception):
@@ -119,17 +112,6 @@ def confirm(prompt: str, default: bool = True) -> bool:
             return False
 
 
-def mask(value: str) -> str:
-    if not value:
-        return ""
-    if "@" in value:
-        local, _, domain = value.partition("@")
-        return f"{local[:2]}***@{domain}"
-    if len(value) <= 4:
-        return "*" * len(value)
-    return f"{value[:3]}{'*' * (len(value) - 5)}{value[-2:]}"
-
-
 def disp_width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
@@ -142,54 +124,6 @@ def is_termux() -> bool:
     return "com.termux" in os.environ.get("PREFIX", "")
 
 
-def parse_passengers(text: str) -> Passengers:
-    """'2' → 어른2 / '2,1' → 어른2 어린이1 / '2,1,1' → +경로1 / '어른2 경로1' 도 OK."""
-    s = text.strip()
-    if not s:
-        return Passengers()
-    named = re.findall(r"(어른|성인|어린이|아이|경로)\s*(\d+)", s)
-    if named:
-        p = Passengers(adult=0)
-        for who, n in named:
-            if who in ("어른", "성인"):
-                p.adult += int(n)
-            elif who in ("어린이", "아이"):
-                p.child += int(n)
-            else:
-                p.senior += int(n)
-    else:
-        nums = re.split(r"[,\s/]+", s)
-        if not all(n.isdigit() for n in nums) or len(nums) > 3:
-            raise ValueError("예: 1 / 2,1 (어른2 어린이1) / 2,1,1 (+경로1)")
-        counts = [int(n) for n in nums] + [0, 0]
-        p = Passengers(adult=counts[0], child=counts[1], senior=counts[2])
-    p.validate()
-    return p
-
-
-def parse_selection(text: str, count: int) -> list:
-    """'3,1,5' / '2-4' / '1 3' → 0부터 시작하는 인덱스 목록 (입력 순서 = 우선순위)."""
-    tokens = [t for t in re.split(r"[,\s]+", text.strip()) if t]
-    if not tokens:
-        raise ValueError("번호를 하나 이상 골라줘")
-    picked: list = []
-    for tok in tokens:
-        m = re.fullmatch(r"(\d+)(?:[-~](\d+))?", tok)
-        if not m:
-            raise ValueError(f"'{tok}' 은(는) 번호가 아니야")
-        a = int(m.group(1))
-        b = int(m.group(2)) if m.group(2) else a
-        step = 1 if b >= a else -1
-        for n in range(a, b + step, step):
-            if not 1 <= n <= count:
-                raise ValueError(f"{n}번은 목록에 없어 (1~{count})")
-            if n - 1 not in picked:
-                picked.append(n - 1)
-    if len(picked) > MAX_TARGETS:
-        raise ValueError(f"열차는 최대 {MAX_TARGETS}개까지만 골라줘")
-    return picked
-
-
 # =============================================================================== 공통
 
 
@@ -197,14 +131,6 @@ def make_client(cfg: Config, simulate: bool):
     if simulate:
         return SimulatedKorail()
     return KorailClient(cfg.korail_id, cfg.korail_pw, version=cfg.api_version, user_agent=cfg.user_agent)
-
-
-def search_trains(client, dep, arr, date, hhmmss, passengers, train_type):
-    try:
-        return client.search(dep, arr, date, hhmmss, passengers, train_type)
-    except NeedLoginError:
-        client.login()
-        return client.search(dep, arr, date, hhmmss, passengers, train_type)
 
 
 def print_trains(trains: list, start: int = 1) -> None:
@@ -824,6 +750,285 @@ def cmd_check(args) -> int:
     return 0
 
 
+# =============================================================================== 텔레그램 봇 (친구랑 같이 쓰기)
+
+
+def bot_store() -> JobStore:
+    return JobStore(app_dir() / "bot")
+
+
+def _bot_ready(cfg: Config) -> bool:
+    if cfg.telegram_token and cfg.bot_admin_id:
+        return True
+    print("  ❌ 봇 설정부터 해줘: korail-macro bot setup")
+    return False
+
+
+def _latest_sender(api: TelegramAPI):
+    """봇한테 마지막으로 개인 메시지 보낸 사람 (id, 이름)."""
+    for update in reversed(api.get_updates(timeout=0)):
+        msg = update.get("message") or {}
+        sender = msg.get("from") or {}
+        if (msg.get("chat") or {}).get("type") == "private" and sender.get("id") and not sender.get("is_bot"):
+            name = " ".join(p for p in (sender.get("first_name"), sender.get("last_name")) if p)
+            return int(sender["id"]), name or str(sender["id"])
+    return None
+
+
+def cmd_bot_setup(args) -> int:  # noqa: ARG001
+    saved = load_config(apply_env=False)
+    print("\n🤖 텔레그램 봇 설정 — 친구들이 폰(텔레그램)으로 같이 쓰게 해줄게")
+    print("   봇은 이 컴퓨터에서 돌고, 친구들은 각자 자기 코레일 계정으로 써.\n")
+    token = saved.telegram_token
+    if not (token and confirm(f"알림용으로 등록한 텔레그램 봇({mask(token)})을 그대로 쓸까?")):
+        print("  1. 텔레그램에서 @BotFather 검색 → /newbot → 봇 이름 정하면 토큰을 줘")
+        token = ask("봇 토큰", parse=lambda s: s if ":" in s else _raise("토큰 모양이 이상해 (숫자:영문 형태야)"))
+    api = TelegramAPI(token)
+    try:
+        me = api.get_me()
+        api.delete_webhook()
+    except TelegramError as e:
+        print(f"  ❌ 봇 확인 실패: {e}")
+        return 1
+    username = me.get("username", "")
+    print(f"  ✅ 봇 확인: @{username}")
+
+    print(f"\n  2. 이제 텔레그램에서 @{username} 한테 /start 보내줘 (보낸 사람이 관리자가 돼)")
+    admin = None
+    for _ in range(3):
+        _input("  보냈으면 엔터!")
+        try:
+            admin = _latest_sender(api)
+        except TelegramError as e:
+            print(f"    ❌ 확인 실패: {e}")
+            print("       (봇이 이미 켜져 있으면 korail-macro bot stop 하고 다시 해줘)")
+            continue
+        if admin:
+            break
+        print("    아직 메시지가 안 보여. 다시 보내고 엔터 눌러줘")
+    if admin:
+        admin_id, admin_name = admin
+        print(f"  ✅ 관리자: {admin_name} (ID {admin_id})")
+    else:
+        admin_id = ask("텔레그램 ID 를 직접 입력해줘", parse=lambda s: s if s.isdigit() else _raise("숫자만 입력해줘"))
+
+    saved.telegram_token = token
+    saved.bot_admin_id = str(admin_id)
+    if not saved.telegram_chat_id:
+        saved.telegram_chat_id = str(admin_id)  # 혼자 쓰는 CLI 매크로 알림도 이 봇으로 받게
+    save_config(saved)
+    try:
+        api.set_commands(COMMANDS)
+    except TelegramError:
+        pass
+    print("\n  🎉 설정 끝!")
+    print("     봇 켜기 (백그라운드)   korail-macro bot start")
+    print(f"     친구한테 보낼 링크      https://t.me/{username}")
+    print("     친구가 /start 하면 형한테 승인 요청이 와. 승인 누르면 끝!")
+    return 0
+
+
+def _raise(message: str):
+    raise ValueError(message)
+
+
+def cmd_bot_run(args) -> int:
+    cfg = load_config()
+    if not _bot_ready(cfg):
+        return 1
+    store = bot_store()
+    if not args.background and is_running(store.read_state(BOT_PROC_ID)):
+        print("  봇이 이미 백그라운드에서 돌고 있어 (korail-macro bot status)")
+        return 1
+
+    def log(message: str) -> None:
+        print(f"[{now_kst():%m/%d %H:%M:%S}] {message}", flush=True)
+
+    stop = {"flag": False}
+
+    def _on_signal(signum, frame):  # noqa: ARG001
+        stop["flag"] = True
+
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
+
+    api = TelegramAPI(cfg.telegram_token)
+    username = ""
+    try:
+        username = api.get_me().get("username", "")
+    except TelegramError as e:
+        log(f"⚠️ 봇 정보 확인 실패: {e}")
+    if not args.background:
+        store.clear_stop(BOT_PROC_ID)
+    store.write_state(
+        BOT_PROC_ID,
+        status="running",
+        pid=os.getpid(),
+        started_at=now_kst().isoformat(timespec="seconds"),
+        finished_at=None,
+        message="봇 실행 중",
+        username=username,
+        simulate=bool(args.simulate),
+    )
+    bot = KorailBot(api, cfg, root=store.root, simulate=args.simulate, log=log)
+    last = {"t": 0.0}
+
+    def on_tick() -> None:
+        if time.monotonic() - last["t"] >= 30:
+            last["t"] = time.monotonic()
+            store.write_state(BOT_PROC_ID, message="봇 실행 중")
+
+    if not args.background:
+        print(f"🤖 봇 켜졌어{f' (@{username})' if username else ''}! 멈추려면 Ctrl+C" + (" · 🧪 연습 모드" if args.simulate else ""))
+    try:
+        bot.run_forever(should_stop=lambda: stop["flag"] or store.stop_requested(BOT_PROC_ID), on_tick=on_tick)
+    except KeyboardInterrupt:
+        log("🛑 Ctrl+C — 돌던 작업은 잠깐 멈춰두고 다음에 켜면 이어서 할게")
+        bot.jobs.shutdown()
+    finally:
+        store.write_state(BOT_PROC_ID, status="stopped", message="봇 꺼짐", finished_at=now_kst().isoformat(timespec="seconds"))
+        store.clear_stop(BOT_PROC_ID)
+    return 0
+
+
+def cmd_bot_start(args) -> int:
+    cfg = load_config()
+    if not _bot_ready(cfg):
+        return 1
+    store = bot_store()
+    if is_running(store.read_state(BOT_PROC_ID)):
+        print("  봇은 이미 돌고 있어 👍 (korail-macro bot status)")
+        return 0
+    extra = ["--simulate"] if getattr(args, "simulate", False) else []
+    proc = start_background(store, BOT_PROC_ID, args=["bot", "run", "--background"] + extra, home=app_dir())
+    for _ in range(25):
+        time.sleep(0.2)
+        if proc.poll() is not None or store.read_state(BOT_PROC_ID).get("status") == "running":
+            break
+    if proc.poll() is not None:
+        print("  ❌ 봇이 바로 꺼졌어. 로그 마지막 부분:")
+        try:
+            for line in store.log_path(BOT_PROC_ID).read_text(encoding="utf-8", errors="replace").splitlines()[-15:]:
+                print(f"     {line}")
+        except OSError:
+            pass
+        return 1
+    username = store.read_state(BOT_PROC_ID).get("username")
+    print(f"\n  🤖 봇을 백그라운드로 켰어!{f' (@{username})' if username else ''}")
+    print("     상태 보기   korail-macro bot status")
+    print("     로그 보기   korail-macro bot log -f")
+    print("     끄기        korail-macro bot stop")
+    if username:
+        print(f"     친구 초대   https://t.me/{username}")
+    print("     이 창은 닫아도 돼. 컴퓨터(폰)는 켜져 있어야 봇이 돌아 🙏")
+    if is_termux():
+        print("     📌 Termux 는 'termux-wake-lock' 켜두고 배터리 최적화 꺼야 폰이 안 재워")
+    return 0
+
+
+def cmd_bot_stop(args) -> int:  # noqa: ARG001
+    store = bot_store()
+    print("  봇 끄는 중... (돌던 작업은 다음에 켜면 이어서 해)")
+    print(f"  {stop_job(store, BOT_PROC_ID, wait=40)}")
+    return 0
+
+
+def cmd_bot_status(args) -> int:  # noqa: ARG001
+    cfg = load_config()
+    store = bot_store()
+    state = store.read_state(BOT_PROC_ID)
+    status = effective_status(state)
+    label = {"running": "🟢 켜져 있음", "starting": "⏳ 켜지는 중"}.get(status, "⚪ 꺼져 있음")
+    print(f"\n🤖 텔레그램 봇: {label}" + (f" (@{state['username']})" if state.get("username") else ""))
+    if not (cfg.telegram_token and cfg.bot_admin_id):
+        print("   아직 설정 전이야 → korail-macro bot setup")
+        return 0
+    if state.get("started_at") and status == "running":
+        try:
+            print(f"   켜진 시각 {datetime.fromisoformat(state['started_at']):%m/%d %H:%M}")
+        except ValueError:
+            pass
+    users_path = store.root / "users.json"
+    try:
+        users = json.loads(users_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        users = {}
+    approved = sum(1 for u in users.values() if u.get("status") == "approved")
+    pending = sum(1 for u in users.values() if u.get("status") == "pending")
+    print(f"   사용자 {approved}명 승인" + (f" · {pending}명 대기 중 (텔레그램에서 승인해줘)" if pending else ""))
+    running = []
+    for job in store.list():
+        job_state = store.read_state(job.id)
+        if job_state.get("status") in ("running", "starting") and status == "running":
+            who = users.get(job.owner, {}).get("name", job.owner)
+            running.append(f"   - {who}: {job.title} · 시도 {int(job_state.get('attempts') or 0):,}회")
+    print(f"   도는 작업 {len(running)}개")
+    for line in running:
+        print(line)
+    return 0
+
+
+def cmd_bot_log(args) -> int:
+    path = bot_store().log_path(BOT_PROC_ID)
+    if not path.exists():
+        print("  아직 봇 로그가 없어 (korail-macro bot start 로 켜면 생겨)")
+        return 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-args.lines :]:
+        print(line)
+    if not args.follow:
+        return 0
+    print("  ── 실시간으로 따라가는 중 (Ctrl+C 로 나가기) ──")
+    with open(path, encoding="utf-8", errors="replace") as f:
+        f.seek(0, os.SEEK_END)
+        try:
+            while True:
+                line = f.readline()
+                if line:
+                    print(line, end="")
+                else:
+                    time.sleep(0.5)
+        except KeyboardInterrupt:
+            print()
+    return 0
+
+
+def cmd_bot(args) -> int:
+    commands = {
+        "setup": cmd_bot_setup,
+        "run": cmd_bot_run,
+        "start": cmd_bot_start,
+        "stop": cmd_bot_stop,
+        "status": cmd_bot_status,
+        "log": cmd_bot_log,
+    }
+    return commands.get(args.bot_command or "status", cmd_bot_status)(args)
+
+
+def bot_menu() -> None:
+    while True:
+        status = effective_status(bot_store().read_state(BOT_PROC_ID))
+        print(f"\n🤖 텔레그램 봇 (친구랑 같이 쓰기) — {'🟢 켜져 있음' if status == 'running' else '⚪ 꺼져 있음'}")
+        action = choose(
+            "뭐 할까?",
+            [
+                ("setup", "봇 설정 (처음 한 번)"),
+                ("start", "봇 켜기 (백그라운드)"),
+                ("stop", "봇 끄기"),
+                ("status", "상태 보기"),
+                ("log", "로그 보기"),
+                ("back", "뒤로"),
+            ],
+        )
+        if action == "back":
+            return
+        cmd_bot(argparse.Namespace(bot_command=action, simulate=False, lines=30, follow=False, background=False))
+
+
 # =============================================================================== 메뉴
 
 
@@ -856,6 +1061,7 @@ def menu() -> int:
                 ("log", "로그 보기"),
                 ("setup", "설정 (계정/알림)"),
                 ("check", "연결 확인 (로그인·조회 테스트)"),
+                ("bot", "친구랑 같이 쓰기 (텔레그램 봇)"),
                 ("demo", "연습 모드 (가짜 서버로 흐름 체험)"),
                 ("quit", "나가기"),
             ],
@@ -880,7 +1086,9 @@ def menu() -> int:
                 cmd_setup(None)
             elif action == "check":
                 cmd_check(argparse.Namespace(simulate=False, dep="서울", arr="부산"))
-        except (KorailError, ValueError, JobNotFound) as e:
+            elif action == "bot":
+                bot_menu()
+        except (KorailError, TelegramError, ValueError, JobNotFound) as e:
             print(f"  ❌ {e}")
 
 
@@ -950,6 +1158,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--arr", default="부산")
     s.add_argument("--simulate", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_check)
+
+    s = sub.add_parser("bot", help="텔레그램 봇 — 친구들이 폰으로 같이 쓰기")
+    bot_sub = s.add_subparsers(dest="bot_command")
+    bot_sub.add_parser("setup", help="봇 토큰 + 관리자 등록 (처음 한 번)")
+    b = bot_sub.add_parser("run", help="이 창에서 봇 실행")
+    b.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
+    b.add_argument("--simulate", action="store_true", help="연습 모드 (가짜 코레일 서버)")
+    b = bot_sub.add_parser("start", help="백그라운드로 봇 켜기")
+    b.add_argument("--simulate", action="store_true", help="연습 모드 (가짜 코레일 서버)")
+    bot_sub.add_parser("stop", help="봇 끄기")
+    bot_sub.add_parser("status", help="봇 상태")
+    b = bot_sub.add_parser("log", help="봇 로그")
+    b.add_argument("-n", "--lines", type=int, default=30)
+    b.add_argument("-f", "--follow", action="store_true")
+    s.set_defaults(func=cmd_bot)
     return p
 
 
@@ -966,6 +1189,6 @@ def main(argv=None) -> int:
     except Abort:
         print("\n  입력이 끊겨서 종료할게")
         return 1
-    except (JobNotFound, ValueError) as e:
+    except (JobNotFound, TelegramError, ValueError) as e:
         print(f"  ❌ {e}")
         return 1

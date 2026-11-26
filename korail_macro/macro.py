@@ -118,6 +118,8 @@ class MacroRunner:
         monotonic: Callable[[], float] = time.monotonic,
         now=now_kst,
         rng: random.Random | None = None,
+        announce_start: bool = True,
+        announce_stop: bool = True,
     ):
         self.job = job
         self.client = client
@@ -129,6 +131,8 @@ class MacroRunner:
         self._mono = monotonic
         self.now = now
         self.rng = rng or random.Random()
+        self.announce_start = announce_start
+        self.announce_stop = announce_stop  # False 면 '멈춤' 알림은 안 보냄 (봇은 직접 답장하니까)
 
         self.attempts = 0
         self.consecutive_errors = 0
@@ -147,7 +151,8 @@ class MacroRunner:
     # ------------------------------------------------------------------ 공개
 
     def run(self) -> Result:
-        self.notifier.send("🚄 매크로 시작", self.job.summary(), LOW)
+        if self.announce_start:
+            self.notifier.send("🚄 매크로 시작", self.job.summary(), LOW)
         try:
             result = self._loop()
         except KeyboardInterrupt:
@@ -388,6 +393,8 @@ class MacroRunner:
         self.reporter.block(body.splitlines())
         if result.outcome in (Outcome.RESERVED, Outcome.FOUND):
             self.reporter.bell()
+        if result.outcome is Outcome.STOPPED and not self.announce_stop:
+            return
         self.notifier.send(title, body, priority)
 
     def _progress(self, message: str) -> None:

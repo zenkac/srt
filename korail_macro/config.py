@@ -29,6 +29,11 @@ class Config:
     # 코레일 앱 흉내 (코레일이 업데이트하면 여기만 바꾸면 됨)
     api_version: str = DEFAULT_VERSION
     user_agent: str = DEFAULT_USER_AGENT
+    # 텔레그램 봇 (친구들이랑 같이 쓰기). 봇 토큰은 위 telegram_token 을 같이 쓴다
+    bot_admin_id: str = ""  # 관리자(형) 텔레그램 ID
+    bot_max_jobs_per_user: int = 3
+    bot_max_jobs_total: int = 10
+    bot_min_gap: float = 0.3  # 모든 작업 합쳐서 코레일 요청 사이 최소 간격(초)
 
     @property
     def has_account(self) -> bool:

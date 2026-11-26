@@ -73,8 +73,11 @@ def is_running(state: dict) -> bool:
     return effective_status(state) in RUNNING_STATES
 
 
-def start_background(store: JobStore, job_id: str) -> subprocess.Popen:
-    """작업을 백그라운드 프로세스로 띄운다. (로그는 store.log_path(job_id))"""
+def start_background(store: JobStore, job_id: str, *, args: list | None = None, home: Path | None = None) -> subprocess.Popen:
+    """작업을 백그라운드 프로세스로 띄운다. (로그는 store.log_path(job_id))
+
+    args 를 주면 `korail-macro <args>` 를 띄운다 (텔레그램 봇용). home 은 자식 프로세스의 데이터 폴더.
+    """
     store.clear_stop(job_id)
     log_path = store.log_path(job_id)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -85,9 +88,9 @@ def start_background(store: JobStore, job_id: str) -> subprocess.Popen:
     # 설치 안 하고 소스 폴더에서 바로 돌리는 경우에도 패키지를 찾을 수 있게
     pkg_parent = str(Path(__file__).resolve().parent.parent)
     env["PYTHONPATH"] = pkg_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    env["KORAIL_MACRO_HOME"] = str(store.root)
+    env["KORAIL_MACRO_HOME"] = str(home or store.root)
 
-    cmd = [sys.executable, "-m", "korail_macro", "run", job_id, "--background"]
+    cmd = [sys.executable, "-m", "korail_macro"] + (args or ["run", job_id, "--background"])
     kwargs: dict = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(

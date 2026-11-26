@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from korail_macro.cli import mask, parse_passengers, parse_selection
+from korail_macro.inputs import mask, parse_passengers, parse_selection
 from korail_macro.stations import normalize_station, suggest_stations
 from korail_macro.timeutil import add_minutes, fmt_date, fmt_duration, parse_date, parse_time
 

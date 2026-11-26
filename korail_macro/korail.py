@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import base64
 import re
+import threading
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
@@ -365,6 +367,27 @@ class Reservation:
 # --------------------------------------------------------------------------- 클라이언트
 
 
+class Throttle:
+    """여러 작업이 한 컴퓨터(같은 IP)에서 코레일을 두드릴 때, 전체 요청 사이 최소 간격을 지킨다.
+
+    텔레그램 봇으로 친구들 작업이 한꺼번에 돌 때 코레일한테 IP 차단당하지 않게 하려는 장치.
+    """
+
+    def __init__(self, min_gap: float):
+        self.min_gap = max(0.0, float(min_gap))
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            delay = self._next - now
+            self._next = max(now, self._next) + self.min_gap
+        if delay > 0:
+            time.sleep(delay)
+
+
+
 def normalize_user_id(user_id: str) -> str:
     """휴대폰 번호는 코레일이 요구하는 010-1234-5678 형태로 맞춘다."""
     s = user_id.strip()
@@ -400,6 +423,7 @@ class KorailClient:
         user_agent: str = DEFAULT_USER_AGENT,
         timeout: float = 10.0,
         session: requests.Session | None = None,
+        throttle: Throttle | None = None,
     ):
         self.user_id = normalize_user_id(user_id)
         self._password = password
@@ -411,11 +435,14 @@ class KorailClient:
         self.logged_in = False
         self.name = ""
         self.membership_no = ""
+        self.throttle = throttle
 
     # ---------------------------------------------------------------- 내부 호출
 
     def _call(self, method: str, name: str, params: dict) -> dict:
         url = BASE_URL + ENDPOINTS[name]
+        if self.throttle:
+            self.throttle.wait()
         try:
             if method == "GET":
                 resp = self.session.get(url, params=params, timeout=self.timeout)
@@ -605,3 +632,12 @@ class KorailClient:
                 trains = [trains]
             result.extend(Reservation.from_api(t) for t in trains if isinstance(t, dict))
         return result
+
+
+def search_trains(client, dep, arr, date, hhmmss, passengers, train_type=TrainType.ALL) -> list:
+    """조회하다가 로그인이 필요하다고 하면 로그인하고 한 번 더."""
+    try:
+        return client.search(dep, arr, date, hhmmss, passengers, train_type)
+    except NeedLoginError:
+        client.login()
+        return client.search(dep, arr, date, hhmmss, passengers, train_type)
