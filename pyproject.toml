@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "korail-macro"
+version = "0.1.0"
+description = "코레일(KTX) 매진 열차 빈자리 자동 예약 매크로 — 백그라운드 실행 + 폰 알림"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "requests>=2.25",
+]
+
+[project.optional-dependencies]
+# pycryptodome 은 테스트에서 직접 구현한 AES 를 검증할 때만 쓴다
+dev = ["pytest>=7", "pycryptodome>=3.10"]
+
+[project.scripts]
+korail-macro = "korail_macro.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["korail_macro*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
